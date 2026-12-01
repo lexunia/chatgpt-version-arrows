@@ -34,11 +34,13 @@ The response contains the full message `mapping` with `parent`/`children` links,
 
 The extension identifies ChatGPT's native conversation loader by its `forceFull` option and the paginated history request. The full request can sit in the loader itself or in a helper. The wrapper sets `forceFull: true` and combines the resulting graph with the conversation's live AppScope state.
 
+Module registration and native dynamic imports are observed during discovery. These hooks are removed once the history loader and Work message components have been found.
+
 Temporary AppShell chats use the same full-history path. Other caller options, including `isTemporaryChat`, are passed through to the loader.
 
 A provisional `initialResponse.mapping` containing `paginated-root` is removed from the copied loader options, causing the loader to fetch the full conversation. A full initial response is retained.
 
-Partial graphs recovered from AppScope provide read-only input for version detection. Missing version branches are restored in AppScope from a full graph. Graphs and runtime adapters are associated with their conversation owner.
+The adapter reads AppScope from the message's React hooks, including memoized values. Partial graphs recovered from AppScope provide read-only input for version detection. Missing version branches are restored in AppScope from a full graph. Graphs and runtime adapters are associated with their conversation owner.
 
 The native full-history loader is the adapter's single source of full graphs.
 
@@ -47,6 +49,8 @@ The conversation history stays in page memory for the arrows, even with the grap
 ### Version arrows and branch selection
 
 The adapter adds compact previous/next controls to the existing message action rows. When AppShell already renders valid native response arrows, the extension leaves them in place. It supplies matching arrows when the native controls are missing and removes false version controls when the visible graph contains only one real response.
+
+The native **See versions** control is hidden only when the extension's replacement is ready. A copy of the full history passed to the client includes `metadata.has_versions` for confirmed user-message versions, keeping the native control available as a fallback.
 
 The assistant's action row is identified by its native regenerate button or its **More actions** trigger, depending on where the client puts regeneration.
 
@@ -62,16 +66,11 @@ Controls remain visible but disabled during native switching, generation, and un
 
 ### Work prompt editing
 
-The native AppShell edit path blocks user-prompt editing in Work (`tpp`) at two points:
+The Work editor in `core/app-shell-pagination.js` connects the native edit button and prompt editor by supplying the missing edit callback through the message-action builder and preserving it through the Work message component.
 
-- The conversation page omits `onEditUserMessage` for Work, so the message actions have no edit button.
-- The normal Chat edit handler rejects `tpp` conversations with `Work messages cannot be edited with the Chat flow.`
+On save, it builds the edited message with the client's message builder and sends it through `submitChatGPTCompletion`, carrying the target's parent, model, reasoning effort, system hints, and attachments. The resulting version is handled by the existing graph and version arrows.
 
-The Work editor in `core/app-shell-pagination.js` supplies `onEditUserMessage` through a wrapper around the native message-action builder, connecting the existing edit button and prompt editor. On save, it builds the edited message with the client's message builder and sends it through `submitChatGPTCompletion`, carrying the target's parent, model, reasoning effort, system hints, and attachments. This uses the Work submission flow instead of the blocked Chat edit handler. The resulting version is handled by the existing graph and version arrows.
-
-The editor uses the AppShell adapter's ownership and busy checks and rechecks the target before submission. It connects to editable, non-shared, non-temporary Work views where the native edit callback is absent.
-
-This implementation depends on private client functions and the server accepting the resulting Work submission; its behavior after future client or server changes is unknown.
+The editor checks conversation ownership, busy state, and target validity before submission. It applies to editable, non-shared, non-temporary Work conversations.
 
 ### Model and reasoning-effort captions
 
@@ -96,6 +95,8 @@ Catalog labels can differ from the final localized labels in the native model se
 The graph panel uses the same history as the arrows. It builds the layout when opened and renders cards around the visible area. Closing the panel releases the layout. Selecting a card opens a preview; **Go to message** uses the same branch switcher as the arrows, then scrolls to the message.
 
 Export is available once the full history is loaded and the conversation is idle. It reads the active branch from ChatGPT and prepares the full tree as JSON, the active branch as JSON, or the active branch as plain text. The file is prepared in chunks and handed to the browser for download.
+
+JSON export removes the `has_versions` flag added for the native UI while preserving the original message metadata.
 
 ## Shared configuration
 

@@ -29,6 +29,10 @@ ChatGPT uses lazy loading for long conversations by default. This extension load
 
 ## Changelog
 
+### 0.7.3
+
+- Fixed bugs after a ChatGPT web client update.
+
 ### 0.7.2
 
 - Version arrows under user prompts now follow the same visibility rules as ChatGPT’s built-in buttons.
