@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.2 Beta 4";
+  const VERSION = "0.7.2 Beta 5";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -23,10 +23,11 @@
     nextResponse: { id: "chatgptConversations.regenerate.next", defaultMessage: "Next response" },
     failed: { id: "chatgptConversations.regenerate.selectFailed", defaultMessage: "Failed to switch response" },
   };
-  const RUNTIME_HINT = /^\/cdn\/assets\/633146\.[a-z0-9]+\.js$/;
+  const RUNTIME_HINT = /\/633146\.[a-z0-9]+\.js$/;
   const MAX_GRAPHS = 3;
   const MAX_EVENTS = 500;
   const graphs = new Map();
+  const nativeVersionMessages = new WeakMap();
   const scopeAdapters = new WeakMap();
   const controlMessages = new WeakMap();
   const pendingConversations = new Set();
@@ -78,6 +79,7 @@
   let graphRevision = 0;
   let historySequence = 0;
   let historyRegistration = null;
+  const factoryImportWatches = new WeakMap();
   let workEditor = null;
   let companion = null;
   const callCompanion = (method, ...args) => {
@@ -240,6 +242,17 @@
     });
   };
 
+  const exportNode = (node) => {
+    const marker = nativeVersionMessages.get(node?.message);
+    if (!marker) return node;
+    const metadata = { ...node.message.metadata };
+    if (marker.hasFlag) metadata.has_versions = marker.flag;
+    else delete metadata.has_versions;
+    const message = { ...node.message, metadata };
+    if (!marker.hasMetadata && !Object.keys(metadata).length) delete message.metadata;
+    return { ...node, message };
+  };
+
   const mergeMappings = (batchMapping, liveMapping, authoritative = true) => {
     const merged = cloneMapping(batchMapping);
     for (const [id, liveNode] of Object.entries(liveMapping ?? {})) {
@@ -287,6 +300,7 @@
       currentNode: typeof payload.current_node === "string" ? payload.current_node : null,
       authoritative,
       batchMapping,
+      exportNode,
       liveMapping: batchMapping,
       mapping: compactMapping(batchMapping),
       revision: ++graphRevision,
@@ -512,6 +526,9 @@
     for (let index = 0; hook && index < 150; index++, hook = hook.next) {
       if (isScope(hook.memoizedState)) return hook.memoizedState;
       if (isScope(hook.memoizedState?.current)) return hook.memoizedState.current;
+      // React stores useMemo results as [value, dependencies]. The scope still
+      // needs the same AppScope brand; other memoized values are not searched.
+      if (Array.isArray(hook.memoizedState) && isScope(hook.memoizedState[0])) return hook.memoizedState[0];
     }
     return null;
   };
@@ -826,8 +843,10 @@
     }
     try {
       if (!ownsGraph(context, graph) || conversationBusy(context)) return false;
-      context.scope.set(adapter.mappingSignal, conversationId, merged);
-      graph.scopeApplications.set(scopeOwner, { mapping: merged, revision: graph.revision });
+      const forNative = nativeVersionHistory({ mapping: merged }, graph).mapping;
+      context.scope.set(adapter.mappingSignal, conversationId, forNative);
+      graph.liveMapping = forNative;
+      graph.scopeApplications.set(scopeOwner, { mapping: forNative, revision: graph.revision });
       if (diagnostics) {
         diagnostics.scopeHydrations++;
         record("scope-hydrated", {
@@ -1391,6 +1410,35 @@
     storeGraph(graph);
     record("full-history-captured", { conversationId });
     schedule();
+    return graph;
+  };
+
+  const nativeVersionHistory = (payload, graph) => {
+    if (!graph) return payload;
+    let mapping = null;
+    const marked = new Set();
+    for (const [id, node] of Object.entries(graph.mapping)) {
+      if (node.visibleRole !== "user" || marked.has(id)) continue;
+      const versions = userVariants(graph, id);
+      if (versions.length < 2) continue;
+      for (const version of versions) {
+        marked.add(version);
+        const saved = payload.mapping[version];
+        if (!saved?.message || saved.message.metadata?.has_versions === true) continue;
+        mapping ??= { ...payload.mapping };
+        const message = { ...saved.message, metadata: { ...saved.message.metadata, has_versions: true } };
+        nativeVersionMessages.set(message, {
+          hasMetadata: Object.hasOwn(saved.message, "metadata"),
+          hasFlag: Object.hasOwn(saved.message.metadata ?? {}, "has_versions"),
+          flag: saved.message.metadata?.has_versions,
+        });
+        mapping[version] = { ...saved, message };
+      }
+    }
+    // Full responses omit the partial endpoint's has_versions flag. Preserve
+    // the native fallback independently of our React adapter; raw graph/export
+    // data above retains the original messages and metadata.
+    return mapping ? { ...payload, mapping } : payload;
   };
 
   const wrapHistoryLoader = (original) => {
@@ -1422,7 +1470,8 @@
       if (diagnostics) diagnostics.fullHistoryLoads++;
       return result.then((payload) => {
         try {
-          captureFullHistory(payload, String(conversationId), scope, sequence);
+          const graph = captureFullHistory(payload, String(conversationId), scope, sequence);
+          return nativeVersionHistory(payload, graph);
         } catch (error) {
           warnOnce("full-history-capture", "The full history could not be captured for version arrows.", {
             error: String(error),
@@ -1491,9 +1540,37 @@
     }
   };
 
+  const watchFactoryImports = (candidate, install) => {
+    if (typeof candidate.ir !== "function") return () => {};
+    let watch = factoryImportWatches.get(candidate);
+    if (!watch) {
+      const original = candidate.ir;
+      const listeners = new Set();
+      const imported = function watchImportedFactories() {
+        return Reflect.apply(original, this, arguments).then((chunk) => {
+          // New runtimes register lazy chunks with a closed-over function,
+          // bypassing require.C. Inspect their module table before registration.
+          for (const listener of listeners) listener(chunk?.__webpack_modules__);
+          return chunk;
+        });
+      };
+      watch = { original, imported, listeners };
+      factoryImportWatches.set(candidate, watch);
+      candidate.ir = imported;
+    }
+    watch.listeners.add(install);
+    return () => {
+      watch.listeners.delete(install);
+      if (watch.listeners.size) return;
+      if (candidate.ir === watch.imported) candidate.ir = watch.original;
+      factoryImportWatches.delete(candidate);
+    };
+  };
+
   const installFullHistory = (candidate) => {
     if (!isShell() || typeof candidate?.C !== "function" || typeof candidate.d !== "function") return false;
     let confirmed = false;
+    let releaseImport = () => {};
     const original = candidate.C;
     const register = function registerHistory(chunk) {
       if (!confirmed) installHistoryFactories(chunk?.__webpack_modules__, candidate.c, confirmLoader);
@@ -1502,11 +1579,15 @@
     };
     const confirmLoader = () => {
       confirmed = true;
+      releaseImport();
       if (candidate.C === register) candidate.C = original;
       if (historyRegistration?.register === register) historyRegistration = null;
     };
     candidate.C = register;
-    historyRegistration = { candidate, original, register };
+    releaseImport = watchFactoryImports(candidate, (factories) => {
+      if (!confirmed) installHistoryFactories(factories, candidate.c, confirmLoader);
+    });
+    historyRegistration = { candidate, original, register, releaseImport };
     installHistoryFactories(candidate.m, candidate.c, confirmLoader);
     return true;
   };
@@ -1943,15 +2024,23 @@
       installFactories(candidate.m, candidate.c);
       if (actionsInstalled && messageUiInstalled) return;
       const original = candidate.C;
+      let releaseImport = () => {};
+      const finish = () => {
+        if (!registration || !actionsInstalled || !messageUiInstalled) return;
+        releaseImport();
+        registration = null;
+        if (candidate.C === register) candidate.C = original;
+      };
       const register = function registerWorkActions(chunk) {
         if (registration) installFactories(chunk?.__webpack_modules__, candidate.c);
-        if (registration && actionsInstalled && messageUiInstalled) {
-          registration = null;
-          if (candidate.C === register) candidate.C = original;
-        }
+        finish();
         return Reflect.apply(original, this, arguments);
       };
-      registration = { candidate, original, register };
+      releaseImport = watchFactoryImports(candidate, (factories) => {
+        if (registration) installFactories(factories, candidate.c);
+        finish();
+      });
+      registration = { candidate, original, register, releaseImport };
       candidate.C = register;
     };
 
@@ -2002,6 +2091,7 @@
     const stop = () => {
       for (const [button, saved] of disabledButtons) restoreButton(button, saved);
       if (registration && registration.candidate.C === registration.register) registration.candidate.C = registration.original;
+      registration?.releaseImport();
       registration = null;
       factoryScan = null;
       callbacks.clear();
@@ -2278,6 +2368,7 @@
     if (historyRegistration && historyRegistration.candidate.C === historyRegistration.register) {
       historyRegistration.candidate.C = historyRegistration.original;
     }
+    historyRegistration?.releaseImport();
   }, { once: true });
 
   if (DIAGNOSTICS_ENABLED) {
