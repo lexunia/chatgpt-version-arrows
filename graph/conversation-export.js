@@ -103,8 +103,7 @@
       } else {
         // Prune alternate child links in a branch export without mutating the
         // original full graph or dropping other node/message metadata.
-        const original = snapshot.graph.exportNode?.(node) ?? node;
-        const value = path ? { ...original, children: (original.children ?? []).filter((child) => path.has(child)) } : original;
+        const value = path ? { ...node, children: (node.children ?? []).filter((child) => path.has(child)) } : node;
         parts.push(`${written++ ? ",\n" : ""}${JSON.stringify(id)}:${JSON.stringify(value)}`);
       }
       if ((i + 1) % 200 === 0 || performance.now() - sliceStart >= 8) {

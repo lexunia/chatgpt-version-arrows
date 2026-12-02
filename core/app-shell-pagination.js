@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.3 Beta 1";
+  const VERSION = "0.7.3 Beta 2";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -27,7 +27,6 @@
   const MAX_GRAPHS = 3;
   const MAX_EVENTS = 500;
   const graphs = new Map();
-  const nativeVersionMessages = new WeakMap();
   const scopeAdapters = new WeakMap();
   const controlMessages = new WeakMap();
   const pendingConversations = new Set();
@@ -35,7 +34,6 @@
   const activityWatches = new Set();
   const disabledNativeButtons = new Map();
   const guardedNativeButtons = new WeakSet();
-  const replacedNativeVersions = new Map();
   const conversationErrors = new Map();
   const attemptedRuntimeUrls = new Set();
   const warned = new Set();
@@ -242,17 +240,6 @@
     });
   };
 
-  const exportNode = (node) => {
-    const marker = nativeVersionMessages.get(node?.message);
-    if (!marker) return node;
-    const metadata = { ...node.message.metadata };
-    if (marker.hasFlag) metadata.has_versions = marker.flag;
-    else delete metadata.has_versions;
-    const message = { ...node.message, metadata };
-    if (!marker.hasMetadata && !Object.keys(metadata).length) delete message.metadata;
-    return { ...node, message };
-  };
-
   const mergeMappings = (batchMapping, liveMapping, authoritative = true) => {
     const merged = cloneMapping(batchMapping);
     for (const [id, liveNode] of Object.entries(liveMapping ?? {})) {
@@ -300,7 +287,6 @@
       currentNode: typeof payload.current_node === "string" ? payload.current_node : null,
       authoritative,
       batchMapping,
-      exportNode,
       liveMapping: batchMapping,
       mapping: compactMapping(batchMapping),
       revision: ++graphRevision,
@@ -843,10 +829,8 @@
     }
     try {
       if (!ownsGraph(context, graph) || conversationBusy(context)) return false;
-      const forNative = nativeVersionHistory({ mapping: merged }, graph).mapping;
-      context.scope.set(adapter.mappingSignal, conversationId, forNative);
-      graph.liveMapping = forNative;
-      graph.scopeApplications.set(scopeOwner, { mapping: forNative, revision: graph.revision });
+      context.scope.set(adapter.mappingSignal, conversationId, merged);
+      graph.scopeApplications.set(scopeOwner, { mapping: merged, revision: graph.revision });
       if (diagnostics) {
         diagnostics.scopeHydrations++;
         record("scope-hydrated", {
@@ -1046,22 +1030,14 @@
     return true;
   };
 
-  const replaceNativeVersions = (root, currentPass, details) => {
-    for (const button of root.querySelectorAll("button")) {
-      if (nativeActionFor(button) !== "versions") continue;
-      replacedNativeVersions.set(button, currentPass);
-      if (button.getAttribute("data-batch-native-action") !== "versions") {
+  const hideNativeVersions = () => {
+    for (const button of document.querySelectorAll(".turn-action-controls button")) {
+      if (nativeActionFor(button) === "versions") {
+        if (button.getAttribute("data-batch-native-action") === "versions") continue;
         button.setAttribute("data-batch-native-action", "versions");
-        if (diagnostics) record("native-versions-suppressed", details);
+      } else if (button.getAttribute("data-batch-native-action") === "versions") {
+        button.removeAttribute("data-batch-native-action");
       }
-    }
-  };
-
-  const releaseNativeVersions = (currentPass) => {
-    for (const [button, seen] of replacedNativeVersions) {
-      if (seen === currentPass && button.isConnected) continue;
-      button.removeAttribute("data-batch-native-action");
-      replacedNativeVersions.delete(button);
     }
   };
 
@@ -1247,9 +1223,6 @@
           if (diagnostics) record(phantom ? "phantom-assistant-pagination-suppressed" : "assistant-pagination-restored", { messageId });
         }
       }
-      if (graph?.authoritative && (hydrated || activity === true) && ids.length >= 2 && !native.hasAttribute("data-batch-pagination-suppressed")) {
-        replaceNativeVersions(row, currentPass, { role: "assistant", messageId });
-      }
       controls?.remove();
       return false;
     }
@@ -1319,9 +1292,6 @@
       if (!row) continue;
       if (paintAssistantPagination(message, context, graph, row, currentPass, activity, hydrated)) {
         painted++;
-        if (graph?.authoritative && switcher && (hydrated || activity === true)) {
-          replaceNativeVersions(row, currentPass, { role: "assistant", messageId });
-        }
       }
     }
     return painted;
@@ -1413,34 +1383,6 @@
     return graph;
   };
 
-  const nativeVersionHistory = (payload, graph) => {
-    if (!graph) return payload;
-    let mapping = null;
-    const marked = new Set();
-    for (const [id, node] of Object.entries(graph.mapping)) {
-      if (node.visibleRole !== "user" || marked.has(id)) continue;
-      const versions = userVariants(graph, id);
-      if (versions.length < 2) continue;
-      for (const version of versions) {
-        marked.add(version);
-        const saved = payload.mapping[version];
-        if (!saved?.message || saved.message.metadata?.has_versions === true) continue;
-        mapping ??= { ...payload.mapping };
-        const message = { ...saved.message, metadata: { ...saved.message.metadata, has_versions: true } };
-        nativeVersionMessages.set(message, {
-          hasMetadata: Object.hasOwn(saved.message, "metadata"),
-          hasFlag: Object.hasOwn(saved.message.metadata ?? {}, "has_versions"),
-          flag: saved.message.metadata?.has_versions,
-        });
-        mapping[version] = { ...saved, message };
-      }
-    }
-    // Full responses omit the partial endpoint's has_versions flag. Preserve
-    // the native fallback independently of our React adapter; raw graph/export
-    // data above retains the original messages and metadata.
-    return mapping ? { ...payload, mapping } : payload;
-  };
-
   const wrapHistoryLoader = (original) => {
     if (historyLoaders.has(original)) return historyLoaders.get(original);
     const wrapped = function fullHistoryLoader(scope, conversationId, options) {
@@ -1470,8 +1412,7 @@
       if (diagnostics) diagnostics.fullHistoryLoads++;
       return result.then((payload) => {
         try {
-          const graph = captureFullHistory(payload, String(conversationId), scope, sequence);
-          return nativeVersionHistory(payload, graph);
+          captureFullHistory(payload, String(conversationId), scope, sequence);
         } catch (error) {
           warnOnce("full-history-capture", "The full history could not be captured for version arrows.", {
             error: String(error),
@@ -2179,13 +2120,14 @@
     if (stopped) return;
     if (diagnostics) diagnostics.renders++;
     const currentPass = ++pass;
+    // The native viewer stays hidden even if arrows, history or runtime discovery fail.
+    hideNativeVersions();
     if (!isShell()) {
       stopWorkspaceWatch();
       for (const controls of document.querySelectorAll(CONTROLS)) controls.remove();
       for (const info of document.querySelectorAll(MODEL_INFO)) info.remove();
       releaseActivityWatches(currentPass);
       releaseNativeButtons(currentPass);
-      releaseNativeVersions(currentPass);
       trimGraphs();
       callCompanion("reconcile");
       return;
@@ -2214,9 +2156,6 @@
       // Known versions remain visible even when AppScope cannot accept the graph.
       if (paintUserPagination(bubble, context, graph, row, currentPass, busy, hydrated)) {
         painted++;
-        if (graph?.authoritative && switcher && (hydrated || activity === true)) {
-          replaceNativeVersions(row, currentPass, { role: "user", messageId: context.messageId });
-        }
       }
     }
     const assistantPainted = reconcileAssistantPagination(currentPass);
@@ -2224,7 +2163,6 @@
     callCompanion("reconcile");
     releaseActivityWatches(currentPass);
     releaseNativeButtons(currentPass);
-    releaseNativeVersions(currentPass);
     for (const controls of document.querySelectorAll(CONTROLS)) {
       if (controls.dataset.pass !== String(currentPass)) controls.remove();
     }
@@ -2362,7 +2300,6 @@
     stopWorkspaceWatch();
     releaseActivityWatches(-1);
     releaseNativeButtons(-1);
-    releaseNativeVersions(-1);
     workEditor?.stop();
     callCompanion("stop");
     if (historyRegistration && historyRegistration.candidate.C === historyRegistration.register) {

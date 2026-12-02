@@ -50,7 +50,7 @@ The conversation history stays in page memory for the arrows, even with the grap
 
 The adapter adds compact previous/next controls to the existing message action rows. When AppShell already renders valid native response arrows, the extension leaves them in place. It supplies matching arrows when the native controls are missing and removes false version controls when the visible graph contains only one real response.
 
-The native **See versions** control is hidden only when the extension's replacement is ready. A copy of the full history passed to the client includes `metadata.has_versions` for confirmed user-message versions, keeping the native control available as a fallback.
+The native **See versions** control is always hidden while the extension is enabled, including during loading or when the version arrows are unavailable.
 
 The assistant's action row is identified by its native regenerate button or its **More actions** trigger, depending on where the client puts regeneration.
 
@@ -95,8 +95,6 @@ Catalog labels can differ from the final localized labels in the native model se
 The graph panel uses the same history as the arrows. It builds the layout when opened and renders cards around the visible area. Closing the panel releases the layout. Selecting a card opens a preview; **Go to message** uses the same branch switcher as the arrows, then scrolls to the message.
 
 Export is available once the full history is loaded and the conversation is idle. It reads the active branch from ChatGPT and prepares the full tree as JSON, the active branch as JSON, or the active branch as plain text. The file is prepared in chunks and handed to the browser for download.
-
-JSON export removes the `has_versions` flag added for the native UI while preserving the original message metadata.
 
 ## Shared configuration
 

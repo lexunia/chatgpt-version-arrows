@@ -19,7 +19,9 @@ html[data-codex-window-type="browser"] [data-batch-edit-pagination] button {
   display: none !important;
 }
 
-html[data-codex-window-type] .turn-action-controls button[data-batch-native-action="versions"] {
+/* Hide the native viewer immediately, including before React/runtime discovery. */
+.turn-action-controls button:has(use[href*="#codex-icon-clock-arrow-rotate-counterclockwise-"]),
+.turn-action-controls button[data-batch-native-action="versions"] {
   display: none !important;
 }
 
