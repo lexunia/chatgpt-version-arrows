@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.4 Beta 1";
+  const VERSION = "0.7.4 Beta 2";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1652,6 +1652,9 @@
     let registration = null;
     let native = null;
     let factoryScan = null;
+    let editImport = null;
+    let editImportFailed = false;
+    let disposed = false;
     let actionsInstalled = false;
     let messageUiInstalled = false;
 
@@ -1666,12 +1669,14 @@
     const isBuilder = (source) => source.includes("renderedTurns") &&
       /\bisReadOnly:[^{}]*isWorkConversation:[^{}]*onEditUserMessage:[^{}]*timestampSeparatorAtMs:/.test(source);
 
-    const findEditFactory = (factories) => {
+    const findEditFactory = (factories, inspectSource) => {
       let match = null;
       for (const id in factories) {
         if (!Object.hasOwn(factories, id)) continue;
         const factory = factories[id];
-        if (!sourceOf(factory).includes("edit_message_unsupported_conversation")) continue;
+        const source = sourceOf(factory);
+        inspectSource?.(source);
+        if (!source.includes("edit_message_unsupported_conversation") || !source.includes("userCompletionMessages:")) continue;
         if (match) return null;
         match = factory;
       }
@@ -1681,6 +1686,35 @@
     const readEditReferences = (factory) => {
       if (!factory) return null;
       const source = sourceOf(factory);
+      if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
+        // The native editor now lives in its own lazy module. Read its imports,
+        // keeping the native request resolver instead of reconstructing it.
+        const edit = source.replace(/\(0,([$\w]+\.[$\w]+)\)\(/g, "$1(");
+        const ref = (pattern) => {
+          const matches = [...edit.matchAll(new RegExp(pattern, "g"))];
+          if (matches.length !== 1) throw new Error("native edit reference changed");
+          const [, alias, name] = matches[0];
+          const id = importedModuleId(source, alias);
+          if (id === null) throw new Error("native edit import changed");
+          return [id, name];
+        };
+        try {
+          return {
+            origin: ref('=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\),[$\\w]+=null=='),
+            target: ref('get\\(([$\\w]+)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
+            build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{message:[$\\w]+\\.message,prompt:'),
+            resolveHints: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
+            attachments: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
+            currentNode: ref('function [$\\w]+\\(\\)\\{return [$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\}'),
+            busy: ref('if\\([$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\|\\|![$\\w]+\\.get'),
+            status: ref('![$\\w]+\\.[$\\w]+\\([$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\)'),
+            classify: ref('!([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.get'),
+            workTask: ref('\\.session\\$\\)\\|\\|null!=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)'),
+            requestContext: ref('let [$\\w]+=([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.get,[$\\w]+\\),[$\\w]+=[$\\w]+\\.request\\.current'),
+            submit: ref('await ([$\\w]+)\\.([$\\w]+)\\([$\\w]+,\\{(?=[^{}]*\\bisSubmissionCurrent:)(?=[^{}]*\\buserCompletionMessages:)'),
+          };
+        } catch { return null; }
+      }
       const marker = source.search(/["']edit_message_unsupported_conversation["']/);
       if (marker < 0) return null;
       // Delimit the edit flow by the busy check and its matching cleanup.
@@ -1741,7 +1775,7 @@
           if (!ref) continue;
           const [id, name] = ref;
           const value = cache[id]?.exports?.[name];
-          const callable = key === "build" || key === "attachments" || key === "classify" || key === "submit" || key === "resolveHints";
+          const callable = key === "build" || key === "attachments" || key === "classify" || key === "submit" || key === "resolveHints" || key === "requestContext";
           if (!value || typeof value !== (callable ? "function" : "object")) return null;
           bound[key] = value;
         }
@@ -1756,12 +1790,33 @@
       const factoryCount = Object.keys(factories).length;
       if (factoryScan?.table.deref() !== factories || factoryScan.count !== factoryCount) {
         // Keep only module IDs and export names, never module source text.
-        const references = readEditReferences(findEditFactory(factories));
-        factoryScan = { table: new WeakRef(factories), count: factoryCount, references };
+        const imports = [];
+        const references = readEditReferences(findEditFactory(factories, (source) => {
+          if (editImport || !source.includes("editChatGptUserMessage")) return;
+          const match = source.match(/\b[$\w]+\.e\((\d+)\)\.then\(\(\)=>[$\w]+\(["']([^"']+)["']\)\)\.then\([$\w]+=>\{let\{editChatGptUserMessage:/);
+          if (match) imports.push([Number(match[1]), match[2]]);
+        }));
+        const lazy = !references && imports.length === 1 ? imports[0] : null;
+        factoryScan = { table: new WeakRef(factories), count: factoryCount, references, lazy };
       }
       native = bindEditReferences(cache, factoryScan.references);
       if (native) factoryScan = null;
       return native;
+    };
+
+    const loadNativeEdit = () => {
+      if (disposed || editImportFailed) return null;
+      if (editImport) return editImport;
+      const lazy = factoryScan?.lazy;
+      if (!lazy || typeof runtime?.e !== "function" || typeof runtime !== "function") return null;
+      editImport = Promise.resolve().then(() => runtime.e(lazy[0])).then(() => {
+        if (stopped || disposed) return;
+        runtime(lazy[1]);
+        factoryScan = null;
+        if (!discoverNative()) throw new Error("The native Work editor dependencies are unavailable.");
+        services.schedule();
+      }).catch((error) => { editImportFailed = true; warn(String(error)); });
+      return editImport;
     };
 
     const targetContext = (conversationId, messageId) => {
@@ -1792,6 +1847,8 @@
       left.selectedModel?.thinkingEffort === right.selectedModel?.thinkingEffort;
 
     const performEdit = async (conversationId, messageId, prompt, renderFormat, inlineSystemHints) => {
+      if (!native && editImport) await editImport;
+      if (disposed) throw new Error("The Work editor has stopped.");
       if (!native) throw new Error("The native Work editor dependencies are unavailable.");
       const context = targetContext(conversationId, messageId);
       const { scope } = context;
@@ -1814,6 +1871,7 @@
       const hasMedia = content.content_type === "multimodal_text" && content.parts.some((part) => typeof part !== "string");
       if (!text && !attachments.length && !hasMedia) throw new Error("The edited message cannot be empty.");
       const sessionFor = () => {
+        if (native.requestContext) return native.requestContext(scope.get, conversationId);
         const state = scope.get(native.requestState, conversationId);
         const serverId = scope.get(native.savedId, conversationId);
         return state.request.current == null && serverId != null ? scope.get(native.requestState, serverId) : state;
@@ -1860,7 +1918,7 @@
         if (input?.isWorkConversation !== true || input.isReadOnly || input.isTemporaryChat ||
             input.sharedConversationLastMessageId != null || typeof input.onEditUserMessage === "function" ||
             typeof input.conversationId !== "string") return Reflect.apply(builder, this, arguments);
-        if (!discoverNative()) {
+        if (!discoverNative() && !loadNativeEdit()) {
           warn("The native Work edit dependencies could not be identified; editing was left unchanged.");
           return Reflect.apply(builder, this, arguments);
         }
@@ -2034,6 +2092,7 @@
       for (const [button, saved] of disabledButtons) if (!busyButtons.has(button)) restoreButton(button, saved);
     };
     const stop = () => {
+      disposed = true;
       for (const [button, saved] of disabledButtons) restoreButton(button, saved);
       if (registration && registration.candidate.C === registration.register) registration.candidate.C = registration.original;
       registration?.releaseImport();
