@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.4 Beta 2";
+  const VERSION = "0.7.4 Beta 3";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1924,7 +1924,13 @@
         }
         const id = input.conversationId;
         if (!callbacks.has(id)) {
-          callbacks.set(id, (messageId, prompt, format, hints) => performEdit(id, messageId, prompt, format, hints));
+          callbacks.set(id, (messageId, prompt, format, hints) => {
+            if (messageId && typeof messageId === "object") {
+              const edit = messageId;
+              return performEdit(id, edit.messageId, edit.prompt, edit.renderFormat, edit.inlineSystemHints);
+            }
+            return performEdit(id, messageId, prompt, format, hints);
+          });
           if (callbacks.size > 4) callbacks.delete(callbacks.keys().next().value);
         }
         return Reflect.apply(builder, this, [{ ...input, onEditUserMessage: callbacks.get(id) }]);
@@ -1972,6 +1978,14 @@
           return wrapped;
         };
         const wrapJsx = (jsx) => function workMessageElement(type, props, key) {
+          // New turn rows filter this callback before the user-message component.
+          // Restore only our owned editable Work item, preserving native handlers.
+          if (props?.isWorkConversation === true && !props.isReadOnly && !props.isTemporaryChat &&
+              props.conversationType === "primary" && props.item?.type === "user-message" && !props.item.isToolOutput &&
+              Object.hasOwn(props, "onEditUserMessage") && props.onEditUserMessage == null &&
+              props.onEditWorkFollowup == null && callbacks.has(props.conversationId)) {
+            props = { ...props, onEditUserMessage: callbacks.get(props.conversationId) };
+          }
           // The page has both a direct bubble and a presentation wrapper that
           // forwards userMessageProps. Preserve the callback at either boundary.
           let next = restoreEdit(props);
