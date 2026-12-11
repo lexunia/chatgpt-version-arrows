@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.3 Beta 2";
+  const VERSION = "0.7.3 Beta 3";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1548,7 +1548,11 @@
       for (const guard of selectorSource.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
         const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
-        const active = parts.map((part) => part.match(/^\(0,([$\w]+)\.([$\w]+)\)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
+        // Minifiers emit either (0, state.active)(...) or state.active(...).
+        // Normalize only that call prefix; retain the same signal/owner checks.
+        const active = parts.map((part) => part
+          .replace(/^\(0,([$\w]+\.[$\w]+)\)\(/, "$1(")
+          .match(/^([$\w]+)\.([$\w]+)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
         for (const read of reads) for (const status of active) {
           if (read[1] !== status[3] || read[2] !== status[1] || read[4] !== status[5]) continue;
           const state = factory && importedExports(runtime, factory, read[2]);
