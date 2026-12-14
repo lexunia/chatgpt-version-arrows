@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.4 Beta 3";
+  const VERSION = "0.7.4 Beta 4";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1702,7 +1702,7 @@
           return {
             origin: ref('=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\),[$\\w]+=null=='),
             target: ref('get\\(([$\\w]+)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
-            build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{message:[$\\w]+\\.message,prompt:'),
+            build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{(?=[^{}]*\\bmessage:[$\\w]+\\.message)(?=[^{}]*\\bprompt:)(?=[^{}]*\\bsystemHints:)'),
             resolveHints: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
             attachments: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
             currentNode: ref('function [$\\w]+\\(\\)\\{return [$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\}'),
