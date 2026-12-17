@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.4 Beta 4";
+  const VERSION = "0.7.4 Beta 5";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1308,10 +1308,17 @@
   const importedModuleId = (source, alias) => {
     const name = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const imports = [...source.matchAll(new RegExp(
-      `(?:^|[^$\\w])${name}\\s*=\\s*[$\\w]+\\(\\s*["']([^"']+)["']\\s*\\)`, "g",
+      `(?:^|[^$\\w])${name}\\s*=\\s*[$\\w]+(?:\\.zO)?\\(\\s*["']([^"']+)["']\\s*(?:,\\s*8\\s*)?\\)`, "g",
     ))];
     const ids = new Set(imports.map((match) => match[1]));
     return ids.size === 1 ? ids.values().next().value : null;
+  };
+  // Current runtime namespace imports expose their module through .a. Normalize
+  // only aliases declared with that contract, solely for source inspection.
+  const normalizeNamespaceReferences = (source, factory = source) => {
+    const aliases = new Set([...factory.matchAll(/(?:^|[^$\w])([$\w]+)\s*=\s*[$\w]+\.zO\(\s*["'][^"']+["']\s*,\s*8\s*\)/g)]
+      .map(match => match[1]));
+    return source.replace(/([$\w]+)\.a(?=\.)/g, (match, alias) => aliases.has(alias) ? alias : match);
   };
   const importedExports = (candidate, source, alias) => {
     const id = importedModuleId(source, alias);
@@ -1538,12 +1545,13 @@
     // Follow the signals used by this exact native selector, rather than
     // guessing busy state from DOM changes or initializing other modules.
     try {
-      const selectorSource = candidateSource(switcher).replace(/\s+/g, "");
+      const originalSelector = candidateSource(switcher).replace(/\s+/g, "");
       // A barrel can re-export the same selector but its local variable names
       // belong to a different closure. Resolve dependencies only in the factory
       // that actually defines this function, not the first export encountered.
       const factory = switcherModuleIds.map(id => candidateSource(runtime.m?.[id]))
-        .find(source => source.replace(/\s+/g, "").includes(selectorSource));
+        .find(source => source.replace(/\s+/g, "").includes(originalSelector));
+      const selectorSource = normalizeNamespaceReferences(originalSelector, factory ?? "");
       const matches = [];
       for (const guard of selectorSource.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
@@ -1685,7 +1693,7 @@
 
     const readEditReferences = (factory) => {
       if (!factory) return null;
-      const source = sourceOf(factory);
+      const source = normalizeNamespaceReferences(sourceOf(factory));
       if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
         // The native editor now lives in its own lazy module. Read its imports,
         // keeping the native request resolver instead of reconstructing it.
@@ -1960,7 +1968,23 @@
       const wrapped = function workMessageUiFactory(module, exports, require) {
         const imports = new WeakMap();
         const messageComponents = new WeakMap();
+        const exportedItems = new WeakMap();
         let editing = null;
+        const restoreUserEdit = (props) => props?.isWorkConversation === true && !props.isReadOnly && !props.isTemporaryChat &&
+          props.conversationType === "primary" && props.item?.type === "user-message" && !props.item.isToolOutput &&
+          Object.hasOwn(props, "onEditUserMessage") && props.onEditUserMessage == null &&
+          props.onEditWorkFollowup == null && callbacks.has(props.conversationId) ?
+          { ...props, onEditUserMessage: callbacks.get(props.conversationId) } : props;
+        const adaptItemExport = (value) => {
+          if (typeof value !== "function") return value;
+          if (exportedItems.has(value)) return exportedItems.get(value);
+          const next = function workMessageItem(...args) {
+            args[0] = restoreUserEdit(args[0]);
+            return Reflect.apply(value, this, args);
+          };
+          exportedItems.set(value, next);
+          return next;
+        };
         const restoreEdit = (props) => editing && props?.message === editing.item.message &&
           props.turnId === editing.turnId && Object.hasOwn(props, "onEditMessage") && props.onEditMessage == null &&
           props.followupEdit == null ? { ...props, onEditMessage: editing.onEditMessage } : props;
@@ -1980,12 +2004,7 @@
         const wrapJsx = (jsx) => function workMessageElement(type, props, key) {
           // New turn rows filter this callback before the user-message component.
           // Restore only our owned editable Work item, preserving native handlers.
-          if (props?.isWorkConversation === true && !props.isReadOnly && !props.isTemporaryChat &&
-              props.conversationType === "primary" && props.item?.type === "user-message" && !props.item.isToolOutput &&
-              Object.hasOwn(props, "onEditUserMessage") && props.onEditUserMessage == null &&
-              props.onEditWorkFollowup == null && callbacks.has(props.conversationId)) {
-            props = { ...props, onEditUserMessage: callbacks.get(props.conversationId) };
-          }
+          props = restoreUserEdit(props);
           // The page has both a direct bubble and a presentation wrapper that
           // forwards userMessageProps. Preserve the callback at either boundary.
           let next = restoreEdit(props);
@@ -2004,6 +2023,11 @@
           return imports.get(value);
         };
         Object.assign(localRequire, require);
+        // The parent turn renderer can live in a different module. Restore our
+        // callback at the exported item itself as well as local JSX boundaries.
+        localRequire.d = (target, getters, values) => target !== exports ? require.d(target, getters, values) : require.d(target,
+          Object.fromEntries(Object.entries(getters ?? {}).map(([name, get]) => [name, () => adaptItemExport(get())])),
+          Object.fromEntries(Object.entries(values ?? {}).map(([name, value]) => [name, adaptItemExport(value)])));
         return factory(module, exports, localRequire);
       };
       wrappedFactories.add(wrapped);
