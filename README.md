@@ -29,6 +29,10 @@ ChatGPT uses lazy loading for long conversations by default. This extension load
 
 ## Changelog
 
+### 0.7.5
+
+- Fixed version switching and Work prompt editing after another ChatGPT web client update.
+
 ### 0.7.4
 
 - Fixed version switching and **Go to message** after a ChatGPT web client update.
