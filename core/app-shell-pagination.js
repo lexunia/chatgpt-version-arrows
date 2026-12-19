@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.5 Beta 5";
+  const VERSION = "0.7.5 Beta 6";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1308,17 +1308,46 @@
   const importedModuleId = (source, alias) => {
     const name = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const imports = [...source.matchAll(new RegExp(
-      `(?:^|[^$\\w])${name}\\s*=\\s*[$\\w]+(?:\\.zO)?\\(\\s*["']([^"']+)["']\\s*(?:,\\s*8\\s*)?\\)`, "g",
+      `(?:^|[^$\\w])${name}\\s*=\\s*[$\\w]+\\(\\s*["']([^"']+)["']\\s*\\)`, "g",
     ))];
     const ids = new Set(imports.map((match) => match[1]));
     return ids.size === 1 ? ids.values().next().value : null;
   };
-  // Current runtime namespace imports expose their module through .a. Normalize
-  // only aliases declared with that contract, solely for source inspection.
-  const normalizeNamespaceReferences = (source, factory = source) => {
-    const aliases = new Set([...factory.matchAll(/(?:^|[^$\w])([$\w]+)\s*=\s*[$\w]+\.zO\(\s*["'][^"']+["']\s*,\s*8\s*\)/g)]
-      .map(match => match[1]));
-    return source.replace(/([$\w]+)\.a(?=\.)/g, (match, alias) => aliases.has(alias) ? alias : match);
+  // Inspect the loader once. Never invoke getters or keep module sources.
+  const namespaceCache = new WeakMap();
+  const namespaceNames = (loader) => {
+    if (!loader) return null;
+    if (namespaceCache.has(loader)) return namespaceCache.get(loader);
+    let names = null;
+    for (const [helper, { value }] of Object.entries(Object.getOwnPropertyDescriptors(loader))) {
+      if (typeof value !== "function" || value.length < 2) continue;
+      const getter = candidateSource(value).match(
+        /\bget\s+([$\w]+)\s*\(\s*\)\s*\{([^{}]*)Object\.defineProperty\(\s*this\s*,\s*["']\1["']\s*,\s*\{\s*value\s*:/);
+      if (!getter || !getter[2].includes(".__esModule") ||
+          !/(?:\b8\s*&\s*[$\w]+|[$\w]+\s*&\s*8\b)/.test(getter[2])) continue;
+      if (names) { names = null; break; }
+      names = { helper, accessor: getter[1] };
+    }
+    namespaceCache.set(loader, names);
+    return names;
+  };
+
+  const normalizeNamespaceReferences = (candidate, factory, inspect = text => text) => {
+    const names = namespaceNames(candidate);
+    const loader = factory.match(/^[^(]*\(\s*[$\w]+\s*,\s*[$\w]+\s*,\s*([$\w]+)\s*\)/)?.[1];
+    if (!names || !loader) return inspect(factory);
+    const imports = new Map();
+    const declaration = /(?<![$\w.])([$\w]+)\s*=\s*([$\w]+)(?:\.([$\w]+))?\(\s*["']([^"']+)["']\s*(?:,\s*(\d+)\s*)?\)/g;
+    for (const [, alias, owner, helper, id, mode] of factory.matchAll(declaration)) {
+      const valid = owner === loader && helper === names.helper && mode === "8" && !imports.has(alias);
+      imports.set(alias, valid ? id : null);
+    }
+    // Only rewrite temporary strings used by dependency discovery.
+    const plain = factory.replace(declaration, (match, alias, owner, helper, id) =>
+      imports.get(alias) === id ? alias + "=" + loader + "(" + JSON.stringify(id) + ")" : match);
+    const unwrap = text => text.replace(/(?<![$\w.])([$\w]+)\.([$\w]+)(?=\.)/g, (match, alias, accessor) =>
+      accessor === names.accessor && imports.get(alias) ? alias : match);
+    return inspect(unwrap(plain), unwrap);
   };
   const importedExports = (candidate, source, alias) => {
     const id = importedModuleId(source, alias);
@@ -1336,7 +1365,7 @@
         const reference = source.slice(position, position + 700).match(
           /children\s*:\s*\(\s*0\s*,\s*[$\w]+\.jsx\s*\)\s*\(\s*([$\w]+)\.([$\w]+)\s*,/,
         );
-        const icon = reference && importedExports(candidate, source, reference[1])?.[reference[2]];
+        const icon = reference && importedExports(candidate, normalizeNamespaceReferences(candidate, source), reference[1])?.[reference[2]];
         if (typeof icon?.createElement === "function") matches[action].add(icon);
       }
     }
@@ -1549,9 +1578,11 @@
       // A barrel can re-export the same selector but its local variable names
       // belong to a different closure. Resolve dependencies only in the factory
       // that actually defines this function, not the first export encountered.
-      const factory = switcherModuleIds.map(id => candidateSource(runtime.m?.[id]))
+      const definingFactory = switcherModuleIds.map(id => candidateSource(runtime.m?.[id]))
         .find(source => source.replace(/\s+/g, "").includes(originalSelector));
-      const selectorSource = normalizeNamespaceReferences(originalSelector, factory ?? "");
+      if (!definingFactory) return;
+      const [factory, selectorSource] = normalizeNamespaceReferences(runtime, definingFactory,
+        (text, unwrap) => [text, unwrap ? unwrap(originalSelector) : originalSelector]);
       const matches = [];
       for (const guard of selectorSource.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
@@ -1647,6 +1678,8 @@
     const originalFactories = new WeakMap();
     const builders = new WeakMap();
     const callbacks = new Map();
+    const nativeEdits = new WeakMap();
+    let draftSignal = null;
     const disabledButtons = new Map();
     const guardedButtons = new WeakSet();
     const warnings = new Set();
@@ -1691,9 +1724,9 @@
       return match;
     };
 
-    const readEditReferences = (factory) => {
+    const readEditReferences = (factory, candidate = runtime) => {
       if (!factory) return null;
-      const source = normalizeNamespaceReferences(sourceOf(factory));
+      const source = normalizeNamespaceReferences(candidate, sourceOf(factory));
       if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
         // The native editor now lives in its own lazy module. Read its imports,
         // keeping the native request resolver instead of reconstructing it.
@@ -1790,7 +1823,7 @@
       } catch { return null; }
       return bound;
     };
-    const resolveNative = (candidate) => bindEditReferences(candidate?.c, readEditReferences(findEditFactory(candidate?.m)));
+    const resolveNative = (candidate) => bindEditReferences(candidate?.c, readEditReferences(findEditFactory(candidate?.m), candidate));
 
     const discoverNative = () => {
       if (native || !runtime) return native;
@@ -1799,14 +1832,28 @@
       if (factoryScan?.table.deref() !== factories || factoryScan.count !== factoryCount) {
         // Keep only module IDs and export names, never module source text.
         const imports = [];
+        const drafts = [];
         const references = readEditReferences(findEditFactory(factories, (source) => {
-          if (editImport || !source.includes("editChatGptUserMessage")) return;
+          if (!source.includes("editChatGptUserMessage")) return;
+          if (source.includes("attachmentDraft:") && source.includes("promptEdit:")) {
+            // Follow the draft read used by the native editor in this same factory.
+            const text = normalizeNamespaceReferences(runtime, source);
+            for (const [,, alias, name] of text.matchAll(
+              /(?:^|[,; ])([$\w]+)=[$\w]+\.get\(([$\w]+)\.([$\w]+),[$\w]+\)(?=[\s\S]{0,900}attachmentDraft:\1\?\.attachments)/g)) {
+              const id = importedModuleId(text, alias);
+              if (id) drafts.push([id, name]);
+            }
+          }
+          if (editImport) return;
           const match = source.match(/\b[$\w]+\.e\((\d+)\)\.then\(\(\)=>[$\w]+\(["']([^"']+)["']\)\)\.then\([$\w]+=>\{let\{editChatGptUserMessage:/);
           if (match) imports.push([Number(match[1]), match[2]]);
         }));
         const lazy = !references && imports.length === 1 ? imports[0] : null;
-        factoryScan = { table: new WeakRef(factories), count: factoryCount, references, lazy };
+        factoryScan = { table: new WeakRef(factories), count: factoryCount, references, lazy, draft: drafts.length === 1 ? drafts[0] : null };
       }
+      const [draftId, field] = factoryScan.draft ?? [];
+      const signal = draftId && cache[draftId]?.exports?.[field];
+      draftSignal = signal?.kind === "readable-family" ? signal : null;
       native = bindEditReferences(cache, factoryScan.references);
       if (native) factoryScan = null;
       return native;
@@ -1854,7 +1901,7 @@
       left.selectedModel?.slug === right.selectedModel?.slug &&
       left.selectedModel?.thinkingEffort === right.selectedModel?.thinkingEffort;
 
-    const performEdit = async (conversationId, messageId, prompt, renderFormat, inlineSystemHints) => {
+    const performEdit = async (conversationId, messageId, prompt, renderFormat, inlineSystemHints, draftCurrent) => {
       if (!native && editImport) await editImport;
       if (disposed) throw new Error("The Work editor has stopped.");
       if (!native) throw new Error("The native Work editor dependencies are unavailable.");
@@ -1892,7 +1939,7 @@
           const currentTarget = scope.get(native.target, key);
           return (fresh.scope.node ?? fresh.scope) === (scope.node ?? scope) &&
             scope.get(native.origin, conversationId) === "tpp" &&
-            sessionFor().request.current === request && sameTarget(currentTarget, target) &&
+            (!draftCurrent || draftCurrent()) && sessionFor().request.current === request && sameTarget(currentTarget, target) &&
             sameHints(hintsFor(currentTarget), systemHints) &&
             !native.classify(scope.get(native.status, conversationId));
         } catch { return false; }
@@ -1924,13 +1971,35 @@
       if (builders.has(builder)) return builders.get(builder);
       const wrapped = function workMessageActions(input) {
         if (input?.isWorkConversation !== true || input.isReadOnly || input.isTemporaryChat ||
-            input.sharedConversationLastMessageId != null || typeof input.onEditUserMessage === "function" ||
+            input.sharedConversationLastMessageId != null || input.onEditWorkFollowup != null ||
             typeof input.conversationId !== "string") return Reflect.apply(builder, this, arguments);
         if (!discoverNative() && !loadNativeEdit()) {
           warn("The native Work edit dependencies could not be identified; editing was left unchanged.");
           return Reflect.apply(builder, this, arguments);
         }
         const id = input.conversationId;
+        const original = input.onEditUserMessage;
+        if (typeof original === "function") {
+          if (draftSignal && nativeEdits.get(original)?.id !== id) {
+            // Keep the native file editor and unknown edit shapes intact.
+            const send = async function (edit) {
+              if (!edit?.turnId || !edit.messageId || typeof edit.prompt !== "string" || arguments.length !== 1)
+                return Reflect.apply(original, this, arguments);
+              if (!native && editImport) await editImport;
+              if (!native || !draftSignal) return Reflect.apply(original, this, arguments);
+              const { scope } = targetContext(id, edit.messageId);
+              const current = () => scope.get(draftSignal, edit.turnId);
+              const draft = current();
+              const files = draft?.attachments;
+              if (!draft || (files && (files.files?.length !== 0 || files.removedIds?.length !== 0)))
+                return Reflect.apply(original, this, arguments);
+              return performEdit(id, edit.messageId, edit.prompt, edit.renderFormat, edit.inlineSystemHints,
+                () => current() === draft);
+            };
+            nativeEdits.set(original, { id, send });
+          }
+          return Reflect.apply(builder, this, arguments);
+        }
         if (!callbacks.has(id)) {
           callbacks.set(id, (messageId, prompt, format, hints) => {
             if (messageId && typeof messageId === "object") {
@@ -1970,11 +2039,16 @@
         const messageComponents = new WeakMap();
         const exportedItems = new WeakMap();
         let editing = null;
-        const restoreUserEdit = (props) => props?.isWorkConversation === true && !props.isReadOnly && !props.isTemporaryChat &&
-          props.conversationType === "primary" && props.item?.type === "user-message" && !props.item.isToolOutput &&
-          Object.hasOwn(props, "onEditUserMessage") && props.onEditUserMessage == null &&
-          props.onEditWorkFollowup == null && callbacks.has(props.conversationId) ?
-          { ...props, onEditUserMessage: callbacks.get(props.conversationId) } : props;
+        const restoreUserEdit = (props) => {
+          if (props?.isWorkConversation !== true || props.isReadOnly || props.isTemporaryChat ||
+              props.conversationType !== "primary" || props.item?.type !== "user-message" || props.item.isToolOutput ||
+              !Object.hasOwn(props, "onEditUserMessage") || props.onEditWorkFollowup != null) return props;
+          const original = props.onEditUserMessage;
+          const route = nativeEdits.get(original);
+          const send = original == null ? callbacks.get(props.conversationId) :
+            route && route.id === props.conversationId ? route.send : null;
+          return send ? { ...props, onEditUserMessage: send } : props;
+        };
         const adaptItemExport = (value) => {
           if (typeof value !== "function") return value;
           if (exportedItems.has(value)) return exportedItems.get(value);
@@ -2003,7 +2077,7 @@
         };
         const wrapJsx = (jsx) => function workMessageElement(type, props, key) {
           // New turn rows filter this callback before the user-message component.
-          // Restore only our owned editable Work item, preserving native handlers.
+          // Only route eligible primary Work messages belonging to this conversation.
           props = restoreUserEdit(props);
           // The page has both a direct bubble and a presentation wrapper that
           // forwards userMessageProps. Preserve the callback at either boundary.
