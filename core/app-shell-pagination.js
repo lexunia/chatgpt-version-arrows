@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.7.5 Beta 6";
+  const VERSION = "0.7.5 Beta 7";
   // Development diagnostics are disabled in release builds. Set DEBUG to true
   // locally when a live AppShell investigation needs an in-memory event log.
   const DEBUG = false;
@@ -1825,8 +1825,19 @@
     };
     const resolveNative = (candidate) => bindEditReferences(candidate?.c, readEditReferences(findEditFactory(candidate?.m), candidate));
 
+    // Work can initialize the target selector only when the user opens the editor.
+    const bindPendingEdit = () => {
+      if (!native && !disposed && factoryScan?.references) {
+        native = bindEditReferences(runtime.c, factoryScan.references);
+        if (native) factoryScan = null;
+      }
+      return native;
+    };
+
     const discoverNative = () => {
       if (native || !runtime) return native;
+      if (factoryScan?.pendingTarget && factoryScan.table.deref() === runtime.m)
+        return bindPendingEdit();
       const { m: factories, c: cache } = runtime;
       const factoryCount = Object.keys(factories).length;
       if (factoryScan?.table.deref() !== factories || factoryScan.count !== factoryCount) {
@@ -1854,9 +1865,14 @@
       const [draftId, field] = factoryScan.draft ?? [];
       const signal = draftId && cache[draftId]?.exports?.[field];
       draftSignal = signal?.kind === "readable-family" ? signal : null;
-      native = bindEditReferences(cache, factoryScan.references);
-      if (native) factoryScan = null;
-      return native;
+      if (bindPendingEdit()) return native;
+      const refs = factoryScan.references;
+      const targetId = refs?.target?.[0];
+      if (targetId && !cache[targetId] && typeof factories[targetId] === "function" &&
+          refs.resolveHints?.[0] === targetId) {
+        factoryScan.pendingTarget = !!bindEditReferences(cache, { ...refs, target: null, resolveHints: null });
+      }
+      return null;
     };
 
     const loadNativeEdit = () => {
@@ -1868,7 +1884,7 @@
         if (stopped || disposed) return;
         runtime(lazy[1]);
         factoryScan = null;
-        if (!discoverNative()) throw new Error("The native Work editor dependencies are unavailable.");
+        if (!discoverNative() && !factoryScan?.pendingTarget) throw new Error("The native Work editor dependencies are unavailable.");
         services.schedule();
       }).catch((error) => { editImportFailed = true; warn(String(error)); });
       return editImport;
@@ -1904,7 +1920,7 @@
     const performEdit = async (conversationId, messageId, prompt, renderFormat, inlineSystemHints, draftCurrent) => {
       if (!native && editImport) await editImport;
       if (disposed) throw new Error("The Work editor has stopped.");
-      if (!native) throw new Error("The native Work editor dependencies are unavailable.");
+      if (!bindPendingEdit()) throw new Error("The native Work editor dependencies are unavailable.");
       const context = targetContext(conversationId, messageId);
       const { scope } = context;
       const key = { conversationId, messageId };
@@ -1973,7 +1989,7 @@
         if (input?.isWorkConversation !== true || input.isReadOnly || input.isTemporaryChat ||
             input.sharedConversationLastMessageId != null || input.onEditWorkFollowup != null ||
             typeof input.conversationId !== "string") return Reflect.apply(builder, this, arguments);
-        if (!discoverNative() && !loadNativeEdit()) {
+        if (!discoverNative() && !factoryScan?.pendingTarget && !loadNativeEdit()) {
           warn("The native Work edit dependencies could not be identified; editing was left unchanged.");
           return Reflect.apply(builder, this, arguments);
         }
@@ -1986,7 +2002,7 @@
               if (!edit?.turnId || !edit.messageId || typeof edit.prompt !== "string" || arguments.length !== 1)
                 return Reflect.apply(original, this, arguments);
               if (!native && editImport) await editImport;
-              if (!native || !draftSignal) return Reflect.apply(original, this, arguments);
+              if (!bindPendingEdit() || !draftSignal) return Reflect.apply(original, this, arguments);
               const { scope } = targetContext(id, edit.messageId);
               const current = () => scope.get(draftSignal, edit.turnId);
               const draft = current();
